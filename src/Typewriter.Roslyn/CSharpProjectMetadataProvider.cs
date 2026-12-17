@@ -56,6 +56,25 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
             cancellationToken: cancellationToken);
     }
 
+    public async Task<IReadOnlyList<ProjectMetadata>> GetMetadataAsync(
+        IReadOnlyList<ProjectContext> projects,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(argument: projects);
+
+        var projectLoader = _projectLoader.CreateSession();
+        var loadedProjects = CreateLoadedProjects();
+        var validationSession = new ManifestValidationSession(cancellationToken: cancellationToken);
+        return await Task.WhenAll(
+            tasks: projects.Select(
+                selector: project => GetMergedMetadataAsync(
+                    projectLoader: projectLoader,
+                    project: project,
+                    loadedProjects: loadedProjects,
+                    validationSession: validationSession,
+                    cancellationToken: cancellationToken))).ConfigureAwait(continueOnCapturedContext: false);
+    }
+
     /// <summary>
     /// Returns the Roslyn compilation built for the project, reusing the metadata cache.
     /// Used by editor services that need real symbol information for the loaded workspace,
