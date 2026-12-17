@@ -1,0 +1,97 @@
+name: RudeySH CLI
+
+on:
+  push:
+    tags:
+      - "v*-rudeysh.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Package version, for example 4.17.1-rudeysh.1
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    name: Build, Test, Pack CLI
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Determine version
+        id: version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { $env:INPUT_VERSION }
+          if ($version -notmatch '^\d+\.\d+\.\d+-rudeysh\.\d+$') {
+            throw "Version '$version' does not match <major>.<minor>.<patch>-rudeysh.<n>."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Restore .NET
+        run: dotnet restore AdaskoTheBeAsT.Typewriter.slnx
+
+      - name: Restore Buildalyzer logger targets
+        run: dotnet restore Buildalyzer/src/Buildalyzer.Logger/Buildalyzer.Logger.csproj --force
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $projects = @(
+            'src/Typewriter.Cli/Typewriter.Cli.csproj',
+            'tests/unit/Typewriter.Buildalyzer.Tests/Typewriter.Buildalyzer.Tests.csproj',
+            'tests/unit/Typewriter.Roslyn.Tests/Typewriter.Roslyn.Tests.csproj',
+            'tests/unit/Typewriter.Engine.Tests/Typewriter.Engine.Tests.csproj',
+            'tests/unit/Typewriter.Cli.Tests/Typewriter.Cli.Tests.csproj',
+            'tests/unit/Typewriter.SnapshotTests/Typewriter.SnapshotTests.csproj'
+          )
+          foreach ($project in $projects) {
+            dotnet build $project --configuration Release --no-restore -m:1 -p:Version=${{ steps.version.outputs.version }}
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $projects = @(
+            'tests/unit/Typewriter.Buildalyzer.Tests',
+            'tests/unit/Typewriter.Roslyn.Tests',
+            'tests/unit/Typewriter.Engine.Tests',
+            'tests/unit/Typewriter.Cli.Tests',
+            'tests/unit/Typewriter.SnapshotTests'
+          )
+          foreach ($project in $projects) {
+            dotnet test --project $project --configuration Release --no-build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Pack CLI tool
+        run: dotnet pack src/Typewriter.Cli/Typewriter.Cli.csproj --configuration Release --no-build --output artifacts/packages -p:Version=${{ steps.version.outputs.version }}
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: rudeysh-typewriter-cli
+          path: artifacts/packages/*.nupkg
+
+      - name: Create GitHub release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME --verify-tag --prerelease --title "RudeySH.Typewriter.Cli ${{ steps.version.outputs.version }}" --generate-notes (Get-ChildItem artifacts/packages/*.nupkg).FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

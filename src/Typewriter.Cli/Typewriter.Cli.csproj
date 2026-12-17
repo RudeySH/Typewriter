@@ -6,13 +6,13 @@
     <Nullable>enable</Nullable>
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>typewriter</ToolCommandName>
-    <PackageId>AdaskoTheBeAsT.Typewriter.Cli</PackageId>
-    <Authors>AdaskoTheBeAsT</Authors>
-    <Description>Command-line Typewriter generator for TypeScript output from C# projects and .tst templates.</Description>
+    <PackageId>RudeySH.Typewriter.Cli</PackageId>
+    <Authors>AdaskoTheBeAsT, RudeySH</Authors>
+    <Description>Fork of AdaskoTheBeAsT.Typewriter.Cli with unreleased fixes. Command-line Typewriter generator for TypeScript output from C# projects and .tst templates.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageProjectUrl>https://github.com/AdaskoTheBeAsT/Typewriter</PackageProjectUrl>
-    <RepositoryUrl>https://github.com/AdaskoTheBeAsT/Typewriter</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/RudeySH/Typewriter</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/RudeySH/Typewriter</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageTags>typewriter;typescript;code-generation;tst;dotnet-tool</PackageTags>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
