@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   pack:
@@ -86,6 +87,24 @@ jobs:
         with:
           name: rudeysh-typewriter-cli
           path: artifacts/packages/*.nupkg
+
+      - name: NuGet login
+        id: nuget_login
+        if: github.ref_type == 'tag'
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Publish to nuget.org
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
+        run: |
+          foreach ($package in Get-ChildItem artifacts/packages/*.nupkg) {
+            dotnet nuget push $package.FullName --api-key $env:NUGET_API_KEY --source https://api.nuget.org/v3/index.json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Create GitHub release
         if: github.ref_type == 'tag'
