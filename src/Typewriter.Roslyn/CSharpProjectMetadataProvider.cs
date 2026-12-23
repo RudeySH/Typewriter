@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -42,18 +43,19 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
         RebuildFromSources,
     }
 
-    public Task<ProjectMetadata> GetMetadataAsync(
+    public async Task<ProjectMetadata> GetMetadataAsync(
         ProjectContext project,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(argument: project);
 
-        return GetMergedMetadataAsync(
+        using var loadedProjects = new ProjectBuilds();
+        return await GetMergedMetadataAsync(
             projectLoader: _projectLoader.CreateSession(),
             project: project,
-            loadedProjects: CreateLoadedProjects(),
+            loadedProjects: loadedProjects,
             validationSession: new ManifestValidationSession(cancellationToken: cancellationToken),
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
     }
 
     /// <summary>
@@ -70,10 +72,11 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
     {
         ArgumentNullException.ThrowIfNull(argument: project);
 
+        using var loadedProjects = new ProjectBuilds();
         var result = await GetMetadataCoreAsync(
             projectLoader: _projectLoader.CreateSession(),
             project: project,
-            loadedProjects: CreateLoadedProjects(),
+            loadedProjects: loadedProjects,
             ancestors: ImmutableHashSet<string>.Empty.WithComparer(equalityComparer: StringComparer.OrdinalIgnoreCase),
             validationSession: new ManifestValidationSession(cancellationToken: cancellationToken),
             cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
@@ -100,13 +103,10 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
         SyntaxTreeCacheOrder.Clear();
     }
 
-    private static ConcurrentDictionary<string, Task<ProjectMetadataBuildResult>> CreateLoadedProjects() =>
-        new(comparer: StringComparer.OrdinalIgnoreCase);
-
     private static async Task<ProjectMetadata> GetMergedMetadataAsync(
         IProjectWorkspaceLoader projectLoader,
         ProjectContext project,
-        ConcurrentDictionary<string, Task<ProjectMetadataBuildResult>> loadedProjects,
+        ProjectBuilds loadedProjects,
         ManifestValidationSession validationSession,
         CancellationToken cancellationToken)
     {
@@ -126,7 +126,22 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
     private static Task<ProjectMetadataBuildResult> GetMetadataCoreAsync(
         IProjectWorkspaceLoader projectLoader,
         ProjectContext project,
-        ConcurrentDictionary<string, Task<ProjectMetadataBuildResult>> loadedProjects,
+        ProjectBuilds loadedProjects,
+        ImmutableHashSet<string> ancestors,
+        ManifestValidationSession validationSession,
+        CancellationToken cancellationToken) =>
+        StartBuild(
+            projectLoader: projectLoader,
+            project: project,
+            loadedProjects: loadedProjects,
+            ancestors: ancestors,
+            validationSession: validationSession,
+            cancellationToken: cancellationToken).GetResultAsync();
+
+    private static ProjectBuild StartBuild(
+        IProjectWorkspaceLoader projectLoader,
+        ProjectContext project,
+        ProjectBuilds loadedProjects,
         ImmutableHashSet<string> ancestors,
         ManifestValidationSession validationSession,
         CancellationToken cancellationToken)
@@ -134,21 +149,23 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
         var projectPath = Path.GetFullPath(path: project.ProjectPath);
         if (ancestors.Contains(item: projectPath))
         {
-            return Task.FromResult(
+            var emptyBuild = new ProjectBuild();
+            emptyBuild.SetResult(
                 result: new ProjectMetadataBuildResult(
                     LocalMetadata: CreateEmptyProjectMetadata(projectPath: projectPath),
-                    Compilation: null,
+                    CompiledProject: CompiledProject.CreateEmpty(projectPath: projectPath),
                     ReferencedProjects: []));
+            return emptyBuild;
         }
 
-        if (loadedProjects.TryGetValue(key: projectPath, value: out var existing))
+        if (loadedProjects.TryGetValue(projectPath: projectPath, build: out var existing))
         {
             return existing;
         }
 
-        var completion = new TaskCompletionSource<ProjectMetadataBuildResult>(creationOptions: TaskCreationOptions.RunContinuationsAsynchronously);
-        var winner = loadedProjects.GetOrAdd(key: projectPath, value: completion.Task);
-        if (!ReferenceEquals(objA: winner, objB: completion.Task))
+        var build = new ProjectBuild();
+        var winner = loadedProjects.GetOrAdd(projectPath: projectPath, build: build);
+        if (!ReferenceEquals(objA: winner, objB: build))
         {
             return winner;
         }
@@ -158,8 +175,9 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
             {
                 try
                 {
-                    completion.TrySetResult(
+                    build.SetResult(
                         result: await LoadMetadataCoreAsync(
+                            build: build,
                             projectLoader: projectLoader,
                             project: project,
                             projectPath: projectPath,
@@ -170,23 +188,24 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
                 }
                 catch (OperationCanceledException exception)
                 {
-                    completion.TrySetCanceled(cancellationToken: exception.CancellationToken);
+                    build.SetCanceled(cancellationToken: exception.CancellationToken);
                 }
                 catch (Exception exception) when (exception is not OutOfMemoryException)
                 {
-                    completion.TrySetException(exception: exception);
+                    build.SetException(exception: exception);
                 }
             },
             cancellationToken: CancellationToken.None);
-        return completion.Task;
+        return build;
     }
 
 #pragma warning disable MA0051 // Method is too long
     private static async Task<ProjectMetadataBuildResult> LoadMetadataCoreAsync(
+        ProjectBuild build,
         IProjectWorkspaceLoader projectLoader,
         ProjectContext project,
         string projectPath,
-        ConcurrentDictionary<string, Task<ProjectMetadataBuildResult>> loadedProjects,
+        ProjectBuilds loadedProjects,
         ImmutableHashSet<string> ancestors,
         ManifestValidationSession validationSession,
         CancellationToken cancellationToken)
@@ -227,7 +246,7 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
             {
                 return new ProjectMetadataBuildResult(
                     LocalMetadata: CreateProjectFileMissingMetadata(projectPath: projectPath),
-                    Compilation: null,
+                    CompiledProject: CompiledProject.CreateEmpty(projectPath: projectPath),
                     ReferencedProjects: []);
             }
 
@@ -241,48 +260,41 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
         {
             return new ProjectMetadataBuildResult(
                 LocalMetadata: CreateProjectLoadFailedMetadata(projectPath: projectPath, diagnostics: loadedProject.Diagnostics),
-                Compilation: null,
+                CompiledProject: CompiledProject.CreateEmpty(projectPath: projectPath),
                 ReferencedProjects: []);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        var referencedProjects = (await Task.WhenAll(
-                tasks: loadedProject.ProjectReferences.Select(
-                    selector: projectReference => GetMetadataCoreAsync(
-                        projectLoader: projectLoader,
-                        project: new ProjectContext(
-                            ProjectPath: projectReference,
-                            WorkspacePath: project.WorkspacePath,
-                            TargetFramework: project.TargetFramework ?? loadedProject.TargetFramework)
-                        {
-                            PerformanceSink = project.PerformanceSink,
-                        },
-                        loadedProjects: loadedProjects,
-                        ancestors: ancestors,
-                        validationSession: validationSession,
-                        cancellationToken: cancellationToken)))
-            .ConfigureAwait(continueOnCapturedContext: false))
-            .ToList();
-
-        timer = new MetadataStageTimer(project: project);
-        var projectReferences = CreateCompilationReferences(
-            referencedProjects: referencedProjects,
-            cancellationToken: cancellationToken);
-        timer.Complete(stage: "Project references");
+        var referencedBuilds = loadedProject.ProjectReferences
+            .Select(
+                selector: projectReference => StartBuild(
+                    projectLoader: projectLoader,
+                    project: new ProjectContext(
+                        ProjectPath: projectReference,
+                        WorkspacePath: project.WorkspacePath,
+                        TargetFramework: project.TargetFramework ?? loadedProject.TargetFramework)
+                    {
+                        PerformanceSink = project.PerformanceSink,
+                    },
+                    loadedProjects: loadedProjects,
+                    ancestors: ancestors,
+                    validationSession: validationSession,
+                    cancellationToken: cancellationToken))
+            .ToArray();
         var currentProject = await CreateCurrentProjectMetadataAsync(
             project: project,
             loadedProject: loadedProject,
-            referencedProjects: referencedProjects,
-            projectReferences: projectReferences,
+            build: build,
+            loadedProjects: loadedProjects,
+            referencedBuilds: referencedBuilds,
             previousSourceTrees: cacheLookup.Result?.SourceTrees,
             cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
         var result = new ProjectMetadataBuildResult(
             LocalMetadata: currentProject.LocalMetadata,
-            Compilation: currentProject.Compilation,
-            ReferencedProjects: referencedProjects)
+            CompiledProject: currentProject.CompiledProject,
+            ReferencedProjects: await Task.WhenAll(tasks: referencedBuilds.Select(selector: referencedBuild => referencedBuild.GetResultAsync())).ConfigureAwait(continueOnCapturedContext: false))
         {
             SourceTrees = currentProject.SourceTrees,
-            AssemblyName = loadedProject.AssemblyName,
         };
         timer = new MetadataStageTimer(project: project);
         AddCachedResult(cacheKey: metadataCacheKey, result: result, loadedProject: loadedProject, validatedVersion: validationVersion);
@@ -294,8 +306,9 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
     private static async Task<ProjectMetadataBuildResult> CreateCurrentProjectMetadataAsync(
         ProjectContext project,
         ProjectLoadResult loadedProject,
-        IReadOnlyList<ProjectMetadataBuildResult> referencedProjects,
-        IReadOnlyList<MetadataReference> projectReferences,
+        ProjectBuild build,
+        ProjectBuilds loadedProjects,
+        IReadOnlyList<ProjectBuild> referencedBuilds,
         IReadOnlyDictionary<string, CachedSyntaxTree>? previousSourceTrees,
         CancellationToken cancellationToken)
 #pragma warning restore MA0051 // Method is too long
@@ -366,6 +379,14 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
         }
 
         timer.Complete(stage: "Parsing");
+
+        // The compilations are enough to continue; the metadata of the references is still being read.
+        var referencedProjects = await Task.WhenAll(tasks: referencedBuilds.Select(selector: referencedBuild => referencedBuild.GetCompiledProjectAsync())).ConfigureAwait(continueOnCapturedContext: false);
+        timer = new MetadataStageTimer(project: project);
+        var projectReferences = CreateCompilationReferences(
+            referencedProjects: referencedProjects,
+            cancellationToken: cancellationToken);
+        timer.Complete(stage: "Project references");
         timer = new MetadataStageTimer(project: project);
         var syntaxTrees = new List<SyntaxTree>(capacity: sourcePaths.Length + 1);
         syntaxTrees.AddRange(collection: parsedTrees);
@@ -384,10 +405,17 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
         compilation = RunSourceGenerators(
             compilation: compilation,
             loadedProject: loadedProject,
+            loadedProjects: loadedProjects,
             parseOptions: parseOptions,
             cancellationToken: cancellationToken,
             diagnostics: out var generatorDiagnostics);
         timer.Complete(stage: "Source generators");
+        var compiledProject = new CompiledProject(
+            ProjectPath: projectPath,
+            AssemblyName: loadedProject.AssemblyName,
+            Compilation: compilation,
+            ReferencedProjects: referencedProjects);
+        build.SetCompiledProject(compiledProject: compiledProject);
         timer = new MetadataStageTimer(project: project);
         var diagnostics = GetCompilationDiagnostics(
                 compilation: compilation,
@@ -496,7 +524,7 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
         timer.Complete(stage: "Metadata extraction");
         return new ProjectMetadataBuildResult(
             LocalMetadata: metadata,
-            Compilation: compilation,
+            CompiledProject: compiledProject,
             ReferencedProjects: [])
         {
             SourceTrees = sourceTrees,
@@ -546,13 +574,13 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
     }
 
     private static IReadOnlyList<MetadataReference> CreateCompilationReferences(
-        IReadOnlyList<ProjectMetadataBuildResult> referencedProjects,
+        IReadOnlyList<CompiledProject> referencedProjects,
         CancellationToken cancellationToken)
     {
         var references = new List<MetadataReference>();
         var seenProjectPaths = new HashSet<string>(comparer: StringComparer.OrdinalIgnoreCase);
-        var visited = new HashSet<ProjectMetadataBuildResult>(comparer: ReferenceEqualityComparer.Instance);
-        var pending = new Stack<ProjectMetadataBuildResult>();
+        var visited = new HashSet<CompiledProject>(comparer: ReferenceEqualityComparer.Instance);
+        var pending = new Stack<CompiledProject>();
         for (var index = referencedProjects.Count - 1; index >= 0; index--)
         {
             pending.Push(item: referencedProjects[index]);
@@ -569,7 +597,7 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
             }
 
             if (current.CompilationReference is not null
-                && seenProjectPaths.Add(item: current.LocalMetadata.ProjectPath))
+                && seenProjectPaths.Add(item: current.ProjectPath))
             {
                 references.Add(item: current.CompilationReference);
             }
@@ -770,11 +798,11 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
     // A built project output would duplicate the assembly identity of its source compilation.
     private static IEnumerable<string> ExcludeProjectOutputs(
         IEnumerable<string> referencePaths,
-        IReadOnlyList<ProjectMetadataBuildResult> referencedProjects)
+        IReadOnlyList<CompiledProject> referencedProjects)
     {
         var projectAssemblyNames = new HashSet<string>(comparer: StringComparer.OrdinalIgnoreCase);
-        var visited = new HashSet<ProjectMetadataBuildResult>(comparer: ReferenceEqualityComparer.Instance);
-        var pending = new Stack<ProjectMetadataBuildResult>(collection: referencedProjects);
+        var visited = new HashSet<CompiledProject>(comparer: ReferenceEqualityComparer.Instance);
+        var pending = new Stack<CompiledProject>(collection: referencedProjects);
         while (pending.TryPop(result: out var current))
         {
             if (!visited.Add(item: current))
@@ -824,13 +852,13 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
     private static CSharpCompilation RunSourceGenerators(
         CSharpCompilation compilation,
         ProjectLoadResult loadedProject,
+        ProjectBuilds loadedProjects,
         CSharpParseOptions parseOptions,
         CancellationToken cancellationToken,
         out IReadOnlyList<GenerationDiagnostic> diagnostics)
     {
-        using var loader = new AnalyzerAssemblyLoader();
-        var generators = CreateSourceGenerators(analyzerReferences: loadedProject.AnalyzerReferences, loader: loader).ToArray();
-        if (generators.Length == 0)
+        var generators = loadedProjects.CreateSourceGenerators(analyzerReferences: loadedProject.AnalyzerReferences);
+        if (generators.Count == 0)
         {
             diagnostics = [];
             return compilation;
@@ -949,20 +977,6 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
         return options;
     }
 #pragma warning restore S3776
-
-    private static IEnumerable<ISourceGenerator> CreateSourceGenerators(
-        IEnumerable<string> analyzerReferences,
-        IAnalyzerAssemblyLoader loader)
-    {
-        foreach (var analyzerReference in analyzerReferences.Where(predicate: File.Exists).Distinct(comparer: StringComparer.OrdinalIgnoreCase))
-        {
-            var reference = new AnalyzerFileReference(fullPath: analyzerReference, assemblyLoader: loader);
-            foreach (var generator in reference.GetGenerators(language: LanguageNames.CSharp))
-            {
-                yield return generator;
-            }
-        }
-    }
 
     private static IEnumerable<Diagnostic> GetCompilationDiagnostics(
         CSharpCompilation compilation,
@@ -1475,9 +1489,98 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
 
     private sealed record CachedDocComment(DocCommentMetadata? Value);
 
+    private sealed class ProjectBuilds : IDisposable
+    {
+        private readonly ConcurrentDictionary<string, ProjectBuild> _builds = new(comparer: StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, Lazy<SourceGeneratorSet>> _sourceGenerators = new(comparer: StringComparer.OrdinalIgnoreCase);
+
+        public bool TryGetValue(string projectPath, [NotNullWhen(returnValue: true)] out ProjectBuild? build) =>
+            _builds.TryGetValue(key: projectPath, value: out build);
+
+        public ProjectBuild GetOrAdd(string projectPath, ProjectBuild build) =>
+            _builds.GetOrAdd(key: projectPath, value: build);
+
+        public IReadOnlyList<ISourceGenerator> CreateSourceGenerators(IEnumerable<string> analyzerReferences)
+        {
+            // Projects usually have the same generators, whose code only has to be compiled once this way.
+            var paths = analyzerReferences.Where(predicate: File.Exists).Distinct(comparer: StringComparer.OrdinalIgnoreCase).ToArray();
+            return _sourceGenerators.GetOrAdd(
+                key: string.Join(separator: '|', value: paths),
+                valueFactory: _ => new Lazy<SourceGeneratorSet>(valueFactory: () => new SourceGeneratorSet(paths: paths))).Value.CreateGenerators();
+        }
+
+        public void Dispose()
+        {
+            foreach (var generators in _sourceGenerators.Values.Where(predicate: generators => generators.IsValueCreated))
+            {
+                generators.Value.Dispose();
+            }
+        }
+    }
+
+    private sealed class SourceGeneratorSet : IDisposable
+    {
+        private readonly AnalyzerAssemblyLoader _loader = new();
+        private readonly AnalyzerFileReference[] _references;
+
+        public SourceGeneratorSet(IEnumerable<string> paths)
+        {
+            _references = paths.Select(selector: path => new AnalyzerFileReference(fullPath: path, assemblyLoader: _loader)).ToArray();
+        }
+
+        public IReadOnlyList<ISourceGenerator> CreateGenerators() =>
+            _references.SelectMany(selector: reference => reference.GetGenerators(language: LanguageNames.CSharp)).ToArray();
+
+        public void Dispose() => _loader.Dispose();
+    }
+
+    private sealed class ProjectBuild
+    {
+        private readonly TaskCompletionSource<CompiledProject> _compiledProject = new(creationOptions: TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<ProjectMetadataBuildResult> _result = new(creationOptions: TaskCreationOptions.RunContinuationsAsynchronously);
+
+#pragma warning disable VSTHRD003 // The build runs on the thread pool, whoever waits for it.
+        public Task<CompiledProject> GetCompiledProjectAsync() => _compiledProject.Task;
+
+        public Task<ProjectMetadataBuildResult> GetResultAsync() => _result.Task;
+#pragma warning restore VSTHRD003
+
+        public void SetCompiledProject(CompiledProject compiledProject) => _compiledProject.TrySetResult(result: compiledProject);
+
+        public void SetResult(ProjectMetadataBuildResult result)
+        {
+            _compiledProject.TrySetResult(result: result.CompiledProject);
+            _result.TrySetResult(result: result);
+        }
+
+        public void SetCanceled(CancellationToken cancellationToken)
+        {
+            _compiledProject.TrySetCanceled(cancellationToken: cancellationToken);
+            _result.TrySetCanceled(cancellationToken: cancellationToken);
+        }
+
+        public void SetException(Exception exception)
+        {
+            _compiledProject.TrySetException(exception: exception);
+            _result.TrySetException(exception: exception);
+        }
+    }
+
+    private sealed record CompiledProject(
+        string ProjectPath,
+        string? AssemblyName,
+        CSharpCompilation? Compilation,
+        IReadOnlyList<CompiledProject> ReferencedProjects)
+    {
+        public MetadataReference? CompilationReference { get; } = Compilation?.ToMetadataReference();
+
+        public static CompiledProject CreateEmpty(string projectPath) =>
+            new(ProjectPath: projectPath, AssemblyName: null, Compilation: null, ReferencedProjects: []);
+    }
+
     private sealed record ProjectMetadataBuildResult(
         ProjectMetadata LocalMetadata,
-        CSharpCompilation? Compilation,
+        CompiledProject CompiledProject,
         IReadOnlyList<ProjectMetadataBuildResult> ReferencedProjects)
     {
         public IReadOnlyDictionary<string, CachedSyntaxTree> SourceTrees { get; init; } = ImmutableDictionary<string, CachedSyntaxTree>.Empty;
@@ -1488,9 +1591,7 @@ public sealed partial class CSharpProjectMetadataProvider : IProjectMetadataProv
 
         public ProjectInputManifest? InputManifest { get; set; }
 
-        public MetadataReference? CompilationReference { get; } = Compilation?.ToMetadataReference();
-
-        public string? AssemblyName { get; init; }
+        public CSharpCompilation? Compilation => CompiledProject.Compilation;
     }
 
     private sealed class FileAdditionalText(string path) : AdditionalText

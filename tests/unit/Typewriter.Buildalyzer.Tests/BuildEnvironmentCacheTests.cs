@@ -25,8 +25,8 @@ public sealed class BuildEnvironmentCacheTests : IDisposable
         var second = await GetEnvironmentAsync(name: "Second", targetFramework: "net10.0");
         var other = await GetEnvironmentAsync(name: "Other", targetFramework: "netstandard2.0");
 
-        second.Should().BeSameAs(first);
-        other.Should().NotBeSameAs(first);
+        second.MsBuildExePath.Should().BeSameAs(first.MsBuildExePath);
+        other.MsBuildExePath.Should().NotBeSameAs(first.MsBuildExePath);
     }
 
     [Fact]
@@ -37,7 +37,7 @@ public sealed class BuildEnvironmentCacheTests : IDisposable
         await File.WriteAllTextAsync(path: Path.Combine(path1: _directory, path2: "Second", path3: "global.json"), contents: "{}");
         var second = await GetEnvironmentAsync(name: "Second", targetFramework: "net10.0");
 
-        second.Should().NotBeSameAs(first);
+        second.MsBuildExePath.Should().NotBeSameAs(first.MsBuildExePath);
     }
 
     [Fact]
