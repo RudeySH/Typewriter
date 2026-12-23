@@ -8,8 +8,9 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
     private const string CreateSatelliteAssembliesDependsOnPropertyName = "CreateSatelliteAssembliesDependsOn";
     private const string PrepareForRunDependsOnPropertyName = "PrepareForRunDependsOn";
     private static readonly StringComparer PathComparer = StringComparer.OrdinalIgnoreCase;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _loadedProjects = new(comparer: PathComparer);
 
-    IProjectWorkspaceLoader IProjectWorkspaceLoader.CreateSession() => new LoadSession();
+    IProjectWorkspaceLoader IProjectWorkspaceLoader.CreateSession() => new LoadSession(loadedProjects: _loadedProjects);
 
     public Task<ProjectLoadResult> LoadAsync(
         ProjectContext project,
@@ -60,7 +61,7 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
                 message: $"Project file does not exist: {projectPath}.");
         }
 
-        var state = new LoadState(projectPath: projectPath, restore: restore, environments: session?.Environments ?? new BuildEnvironmentCache());
+        var state = new LoadState(projectPath: projectPath, restore: restore, session: session);
         try
         {
             var workspacePath = Path.GetFullPath(path: project.WorkspacePath);
@@ -143,6 +144,15 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
             requestedTargetFramework = null;
         }
 
+        if (state.Session?.TryGetBuiltProject(
+                projectPath: projectPath,
+                targetFramework: requestedTargetFramework,
+                declaredTargetFrameworks: declaredTargetFrameworks) is { } builtProject)
+        {
+            AddProject(state: state, result: builtProject, isRootProject: isRootProject);
+            return;
+        }
+
         ApplyGlobalProperties(analyzer: analyzer, properties: solutionProperties);
 
         var isInnerBuild = !string.IsNullOrWhiteSpace(value: requestedTargetFramework) || !analyzer.ProjectFile.IsMultiTargeted;
@@ -195,6 +205,14 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
             }
         }
 
+        AddProject(state: state, result: BuiltProject.Create(result: result), isRootProject: isRootProject);
+    }
+
+    private static void AddProject(
+        LoadState state,
+        BuiltProject result,
+        bool isRootProject)
+    {
         if (isRootProject)
         {
             state.ProjectDirectory = Path.GetDirectoryName(path: result.ProjectFilePath) ?? Environment.CurrentDirectory;
@@ -203,7 +221,7 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
             state.NullableEnabled = IsEnabled(value: result.GetProperty(name: "Nullable"));
             state.ImplicitUsingsEnabled = IsEnabled(value: result.GetProperty(name: "ImplicitUsings"));
             state.GlobalUsings.UnionWith(other: GetImplicitUsings(enabled: state.ImplicitUsingsEnabled, result: result));
-            state.PreprocessorSymbols.UnionWith(other: result.PreprocessorSymbols);
+            state.PreprocessorSymbols.UnionWith(other: result.CompilerCommand?.PreprocessorSymbolNames ?? []);
         }
 
         var currentProjectDirectory = Path.GetDirectoryName(path: result.ProjectFilePath) ?? Environment.CurrentDirectory;
@@ -226,26 +244,27 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
                 .Select(selector: Path.GetFullPath)
                 .Where(predicate: path => !IsInAnyDirectory(path: path, directories: projectReferenceDirectories)));
         state.ReferencePaths.UnionWith(
-            other: result.References
+            other: (result.CompilerCommand?.MetadataReferences ?? [])
                 .Where(predicate: File.Exists)
                 .Select(selector: Path.GetFullPath));
         state.AnalyzerReferences.UnionWith(
-            other: result.AnalyzerReferences
+            other: (result.CompilerCommand?.AnalyzerReferences ?? [])
+                .Select(selector: path => path.ToString(format: null, formatProvider: System.Globalization.CultureInfo.InvariantCulture))
                 .Select(selector: path => ResolveProjectRelativePath(projectPath: result.ProjectFilePath, path: path))
                 .Where(predicate: File.Exists)
                 .Select(selector: Path.GetFullPath));
         state.AdditionalFiles.UnionWith(
-            other: result.AdditionalFiles
+            other: (result.CompilerCommand?.AdditionalFiles ?? [])
+                .Select(selector: path => path.ToString(format: null, formatProvider: System.Globalization.CultureInfo.InvariantCulture))
                 .Select(selector: path => ResolveProjectRelativePath(projectPath: result.ProjectFilePath, path: path))
                 .Where(predicate: File.Exists)
                 .Select(selector: Path.GetFullPath));
         state.AnalyzerConfigFiles.UnionWith(
-            other: (result as global::Buildalyzer.AnalyzerResult)?.CompilerCommand?.AnalyzerConfigPaths
+            other: (result.CompilerCommand?.AnalyzerConfigPaths ?? [])
                 .Select(selector: path => path.ToString(format: null, formatProvider: System.Globalization.CultureInfo.InvariantCulture))
                 .Select(selector: path => ResolveProjectRelativePath(projectPath: result.ProjectFilePath, path: path))
                 .Where(predicate: File.Exists)
-                .Select(selector: Path.GetFullPath)
-                ?? []);
+                .Select(selector: Path.GetFullPath));
 
         foreach (var projectReference in projectReferences)
         {
@@ -273,9 +292,13 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
         string? requestedTargetFramework,
         bool isInnerBuild)
     {
-        var targetFramework = string.IsNullOrWhiteSpace(value: requestedTargetFramework) ? null : requestedTargetFramework;
-        var environment = state.Environments.GetEnvironment(analyzer: analyzer, targetFramework: targetFramework, options: CreateEnvironmentOptions(restore: state.Restore, isInnerBuild: isInnerBuild));
-        return analyzer.Build(targetFramework: targetFramework!, buildEnvironment: environment);
+        var environment = state.Environments.GetEnvironment(
+            analyzer: analyzer,
+            targetFramework: requestedTargetFramework,
+            options: CreateEnvironmentOptions(restore: state.Restore, isInnerBuild: isInnerBuild));
+        return string.IsNullOrWhiteSpace(value: requestedTargetFramework)
+            ? analyzer.Build(buildEnvironment: environment)
+            : analyzer.Build(targetFramework: requestedTargetFramework, buildEnvironment: environment);
     }
 
     private static bool IsMissingCompileTarget(global::Buildalyzer.IAnalyzerResults results) =>
@@ -502,19 +525,18 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
 
     private static string[] GetImplicitUsings(
         bool enabled,
-        global::Buildalyzer.IAnalyzerResult result)
+        BuiltProject result)
     {
         if (!enabled)
         {
             return [];
         }
 
-        if (result.Items.TryGetValue(key: "Using", value: out var usingItems))
+        if (result.Usings is not null)
         {
-            return usingItems
-                .Where(predicate: item => !item.Metadata.TryGetValue(key: "Alias", value: out var alias) || string.IsNullOrWhiteSpace(value: alias))
-                .Where(predicate: item => !item.Metadata.TryGetValue(key: "Static", value: out var isStatic) || !IsEnabled(value: isStatic))
-                .Select(selector: item => item.ItemSpec)
+            return result.Usings
+                .Where(predicate: item => string.IsNullOrWhiteSpace(value: item.Alias) && !IsEnabled(value: item.Static))
+                .Select(selector: item => item.Name)
                 .ToArray();
         }
 
@@ -587,10 +609,20 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
         private static readonly SemaphoreSlim Concurrency = new(initialCount: MaxConcurrentLoads, maxCount: MaxConcurrentLoads);
         private static readonly SemaphoreSlim RestoreGate = new(initialCount: 1, maxCount: 1);
         private readonly Lock _sync = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _loadedProjects;
+        private readonly HashSet<string> _loadedBefore;
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _restoreCovered = new(comparer: PathComparer);
-        private readonly List<(string ProjectPath, string WorkspacePath)> _restorePending = [];
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource> _restoreWaiters = new(comparer: PathComparer);
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ProjectBatchKey, BuiltProject> _builtProjects = new();
+        private readonly List<(string ProjectPath, string WorkspacePath, string? TargetFramework)> _restorePending = [];
         private string? _workspacePath;
         private global::Buildalyzer.AnalyzerManager? _manager;
+
+        public LoadSession(System.Collections.Concurrent.ConcurrentDictionary<string, byte> loadedProjects)
+        {
+            _loadedProjects = loadedProjects;
+            _loadedBefore = loadedProjects.Keys.ToHashSet(comparer: PathComparer);
+        }
 
         public BuildEnvironmentCache Environments { get; } = new();
 
@@ -609,44 +641,16 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
             var workspacePath = Path.GetFullPath(path: project.WorkspacePath);
             lock (_sync)
             {
-                _restorePending.Add(item: (projectPath, workspacePath));
+                _restorePending.Add(item: (projectPath, workspacePath, project.TargetFramework));
             }
 
-            // Lets loads requested together register before the first of them restores.
-            await Task.CompletedTask.ConfigureAwait(options: ConfigureAwaitOptions.ForceYielding);
-
-            // Concurrent restores write the same obj files of shared project references.
-            await RestoreGate.WaitAsync(cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
-            try
+            // A project can be ready before the other projects that are loaded with it.
+            var ready = _restoreWaiters.GetOrAdd(key: projectPath, valueFactory: static _ => new TaskCompletionSource(creationOptions: TaskCreationOptions.RunContinuationsAsynchronously));
+            var pendingLoad = LoadPendingAsync(project: project, projectPath: projectPath, workspacePath: workspacePath, cancellationToken: cancellationToken);
+            await Task.WhenAny(task1: pendingLoad, task2: ready.Task).ConfigureAwait(continueOnCapturedContext: false);
+            if (!ready.Task.IsCompleted && await pendingLoad.ConfigureAwait(continueOnCapturedContext: false) is { } loadedProject)
             {
-                string[] pending;
-                lock (_sync)
-                {
-                    _restorePending.RemoveAll(match: other => _restoreCovered.ContainsKey(key: other.ProjectPath));
-                    pending = _restorePending
-                        .Where(predicate: other => PathComparer.Equals(x: other.WorkspacePath, y: workspacePath))
-                        .Select(selector: other => other.ProjectPath)
-                        .ToArray();
-                    _restorePending.RemoveAll(match: other => PathComparer.Equals(x: other.WorkspacePath, y: workspacePath));
-                }
-
-                // One restore for all waiting projects lets them load in parallel afterwards.
-                if (pending.Length > 1 && await RestoreAsync(project: project, projectPaths: pending, cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false))
-                {
-                    foreach (var path in pending)
-                    {
-                        _restoreCovered.TryAdd(key: path, value: 0);
-                    }
-                }
-
-                if (!_restoreCovered.ContainsKey(key: projectPath))
-                {
-                    return await LoadAsync(project: project, restore: true, cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
-                }
-            }
-            finally
-            {
-                RestoreGate.Release();
+                return loadedProject;
             }
 
             return await LoadAsync(project: project, restore: false, cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
@@ -668,20 +672,234 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
             }
         }
 
-        private static bool RequiresFrameworkMsBuild(global::Buildalyzer.Construction.IProjectFile projectFile) =>
-            projectFile.RequiresNetFramework
-            || (projectFile.TargetFrameworks.Length > 0 && projectFile.TargetFrameworks.All(predicate: IsNetFramework));
+        public BuiltProject? TryGetBuiltProject(
+            string projectPath,
+            string? targetFramework,
+            IReadOnlyList<string> declaredTargetFrameworks) =>
+            _builtProjects.GetValueOrDefault(
+                key: ProjectBatch.CreateKey(
+                    projectPath: projectPath,
+                    targetFramework: targetFramework,
+                    declaredTargetFrameworks: declaredTargetFrameworks));
 
-        private static bool IsNetFramework(string targetFramework) =>
-            targetFramework.StartsWith(value: "net", comparisonType: StringComparison.OrdinalIgnoreCase)
-            && targetFramework[3..].All(predicate: char.IsAsciiDigit);
-
-        private Task<bool> RestoreAsync(ProjectContext project, IReadOnlyList<string> projectPaths, CancellationToken cancellationToken) =>
+        private static Task<T> RunAsync<T>(Func<T> function, CancellationToken cancellationToken) =>
             Task.Factory.StartNew(
-                function: () => RestoreProjects(project: project, projectPaths: projectPaths),
+                function: function,
                 cancellationToken: cancellationToken,
                 creationOptions: TaskCreationOptions.LongRunning,
                 scheduler: TaskScheduler.Default);
+
+        private async Task<ProjectLoadResult?> LoadPendingAsync(
+            ProjectContext project,
+            string projectPath,
+            string workspacePath,
+            CancellationToken cancellationToken)
+        {
+            // Lets loads requested together register before the first of them restores.
+            await Task.CompletedTask.ConfigureAwait(options: ConfigureAwaitOptions.ForceYielding);
+
+            // Concurrent restores write the same obj files of shared project references.
+            await RestoreGate.WaitAsync(cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+            try
+            {
+                (string ProjectPath, string? TargetFramework)[] pending;
+                lock (_sync)
+                {
+                    _restorePending.RemoveAll(match: other => _restoreCovered.ContainsKey(key: other.ProjectPath));
+                    pending = _restorePending
+                        .Where(predicate: other => PathComparer.Equals(x: other.WorkspacePath, y: workspacePath))
+                        .Select(selector: other => (other.ProjectPath, other.TargetFramework))
+                        .ToArray();
+                    _restorePending.RemoveAll(match: other => PathComparer.Equals(x: other.WorkspacePath, y: workspacePath));
+                }
+
+                // One restore and one MSBuild process for all waiting projects and their references.
+                if (pending.Length > 0)
+                {
+                    await LoadTogetherAsync(project: project, pending: pending, cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+                }
+
+                if (!_restoreCovered.ContainsKey(key: projectPath))
+                {
+                    return await LoadAsync(project: project, restore: true, cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+                }
+
+                return null;
+            }
+            finally
+            {
+                RestoreGate.Release();
+            }
+        }
+
+        private async Task<IReadOnlyCollection<KeyValuePair<ProjectBatchKey, BuiltProject>>> BuildAsync(
+            IReadOnlyList<(ProjectBatchItem Item, global::Buildalyzer.Environment.BuildEnvironment Environment)> projects,
+            IReadOnlyList<string> paths,
+            IReadOnlyDictionary<string, string> solutionProperties,
+            bool restored,
+            CancellationToken cancellationToken)
+        {
+            var builds = projects
+                .GroupBy(keySelector: project => project.Environment.MsBuildExePath, comparer: PathComparer)
+                .Select(
+                    selector: group => RunAsync(
+                        function: () =>
+                        {
+                            var items = group.Select(selector: project => project.Item).ToArray();
+                            var built = ProjectBatch.Build(
+                                projects: items,
+                                environment: group.First().Environment,
+                                solutionProperties: solutionProperties);
+                            if (built.Count == items.Length)
+                            {
+                                AddCompleteGroup(paths: paths, built: built, restored: restored);
+                            }
+
+                            return built;
+                        },
+                        cancellationToken: cancellationToken));
+            return (await Task.WhenAll(tasks: builds).ConfigureAwait(continueOnCapturedContext: false))
+                .SelectMany(selector: built => built)
+                .ToArray();
+        }
+
+        private async Task LoadTogetherAsync(
+            ProjectContext project,
+            IReadOnlyList<(string ProjectPath, string? TargetFramework)> pending,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                var workspacePath = Path.GetFullPath(path: project.WorkspacePath);
+                var paths = pending.Select(selector: other => other.ProjectPath).ToArray();
+                var projects = FindProjects(workspacePath: workspacePath, pending: pending, foundAll: out var foundAll);
+                if (projects.Length < 2 && paths.Length < 2)
+                {
+                    return;
+                }
+
+                var solutionProperties = CreateSolutionProperties(workspacePath: workspacePath);
+                var environmentsTask = RunAsync(
+                    function: () => projects
+                        .AsParallel()
+                        .Select(selector: item => (Item: item, Environment: CreateBatchEnvironment(item: item, workspacePath: workspacePath)))
+                        .ToArray(),
+                    cancellationToken: cancellationToken);
+                IReadOnlyCollection<KeyValuePair<ProjectBatchKey, BuiltProject>> built = [];
+                if (foundAll && RestoreState.IsCurrent(projects: projects))
+                {
+                    built = await BuildAsync(
+                        projects: await environmentsTask.ConfigureAwait(continueOnCapturedContext: false),
+                        paths: paths,
+                        solutionProperties: solutionProperties,
+                        restored: false,
+                        cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+                }
+
+                if (built.Count < projects.Length || !IsRestored(paths: paths, built: built.Select(selector: item => item.Value).ToArray()))
+                {
+                    var restoredAt = DateTime.UtcNow;
+                    if (!await RunAsync(function: () => RestoreProjects(project: project, projectPaths: paths), cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false))
+                    {
+                        return;
+                    }
+
+                    built = await BuildAsync(
+                        projects: await environmentsTask.ConfigureAwait(continueOnCapturedContext: false),
+                        paths: paths,
+                        solutionProperties: solutionProperties,
+                        restored: true,
+                        cancellationToken: cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+                    RestoreState.MarkRestored(projects: built.Select(selector: item => item.Value).ToArray(), restoredAt: restoredAt);
+                }
+
+                AddBuiltProjects(paths: paths, built: built);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                // Projects that are not built together still load on their own, which also reports what is wrong.
+                _builtProjects.Clear();
+            }
+        }
+
+        // Projects whose references are all in the same group do not have to wait for the other groups.
+        private void AddCompleteGroup(
+            IReadOnlyList<string> paths,
+            IReadOnlyCollection<KeyValuePair<ProjectBatchKey, BuiltProject>> built,
+            bool restored)
+        {
+            var projects = built.Select(selector: item => item.Value).ToArray();
+            var groupPaths = paths
+                .Where(predicate: path => projects.Any(predicate: project => PathComparer.Equals(x: project.ProjectFilePath, y: path)))
+                .ToArray();
+            if (HasAllReferences(paths: groupPaths, built: projects) && (restored || RestoreState.IsCurrent(projects: projects)))
+            {
+                AddBuiltProjects(paths: groupPaths, built: built);
+            }
+        }
+
+        private void AddBuiltProjects(
+            IReadOnlyList<string> paths,
+            IReadOnlyCollection<KeyValuePair<ProjectBatchKey, BuiltProject>> built)
+        {
+            foreach (var item in built)
+            {
+                _builtProjects.TryAdd(key: item.Key, value: item.Value);
+            }
+
+            foreach (var path in paths)
+            {
+                _restoreCovered.TryAdd(key: path, value: 0);
+                if (_restoreWaiters.TryGetValue(key: path, value: out var waiter))
+                {
+                    waiter.TrySetResult();
+                }
+            }
+        }
+
+        private ProjectBatchItem[] FindProjects(
+            string workspacePath,
+            IReadOnlyList<(string ProjectPath, string? TargetFramework)> pending,
+            out bool foundAll)
+        {
+            var projects = ProjectBatch.FindProjects(manager: GetManager(workspacePath: workspacePath), roots: pending, foundAll: out foundAll)
+                .Where(predicate: item => !_builtProjects.ContainsKey(key: item.Key))
+                .ToArray();
+            var requested = projects
+                .Where(predicate: item => pending.Any(predicate: other => PathComparer.Equals(x: other.ProjectPath, y: item.Analyzer.ProjectFile.Path)))
+                .ToArray();
+
+            // References loaded by an earlier session are usually still cached, so only the requested projects load again.
+            if (projects.Except(second: requested).Any(predicate: item => _loadedBefore.Contains(item: item.Analyzer.ProjectFile.Path)))
+            {
+                foundAll = false;
+                return requested;
+            }
+
+            return projects;
+        }
+
+        // The restore state is only known for projects that were built together.
+        private bool IsRestored(IReadOnlyList<string> paths, IReadOnlyList<BuiltProject> built) =>
+            HasAllReferences(paths: paths, built: built) && RestoreState.IsCurrent(projects: built);
+
+        private bool HasAllReferences(IReadOnlyList<string> paths, IReadOnlyList<BuiltProject> built)
+        {
+            var builtPaths = _builtProjects.Values
+                .Concat(second: built)
+                .Select(selector: project => project.ProjectFilePath)
+                .ToHashSet(comparer: PathComparer);
+            return paths
+                .Concat(second: built.SelectMany(selector: project => project.ProjectReferences))
+                .All(predicate: path => builtPaths.Contains(item: path));
+        }
+
+        private global::Buildalyzer.Environment.BuildEnvironment CreateBatchEnvironment(ProjectBatchItem item, string workspacePath)
+        {
+            var options = CreateEnvironmentOptions(restore: false, isInnerBuild: true);
+            options.WorkingDirectory = Directory.Exists(path: workspacePath) ? workspacePath : Path.GetDirectoryName(path: workspacePath)!;
+            return Environments.GetEnvironment(analyzer: item.Analyzer, targetFramework: item.IsDefault ? null : item.TargetFramework, options: options);
+        }
 
         private async Task<ProjectLoadResult> LoadAsync(ProjectContext project, bool restore, CancellationToken cancellationToken)
         {
@@ -695,6 +913,7 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
                     scheduler: TaskScheduler.Default).ConfigureAwait(continueOnCapturedContext: false);
                 if (!result.Diagnostics.Any(predicate: diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
                 {
+                    _loadedProjects.TryAdd(key: result.ProjectPath, value: 0);
                     foreach (var reference in result.ProjectReferences)
                     {
                         _restoreCovered.TryAdd(key: Path.GetFullPath(path: reference), value: 0);
@@ -719,7 +938,7 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
                 // Restoring a .NET Framework project with the MSBuild of the .NET SDK loses its default runtime identifiers.
                 var analyzer = projectPaths
                     .Select(selector: path => manager.GetProject(projectFilePath: path))
-                    .MaxBy(keySelector: candidate => candidate is not null && RequiresFrameworkMsBuild(projectFile: candidate.ProjectFile));
+                    .MaxBy(keySelector: candidate => candidate is not null && BuildEnvironmentCache.RequiresFrameworkMsBuild(projectFile: candidate.ProjectFile, targetFramework: null));
                 if (analyzer is null)
                 {
                     return false;
@@ -732,7 +951,7 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
 
                 // Buildalyzer escapes the semicolons of a global property, which would turn the list into one path.
                 environmentOptions.EnvironmentVariables[key: "RestoreGraphProjectInput"] = string.Join(separator: ';', values: projectPaths);
-                return analyzer.Build(environmentOptions: environmentOptions).OverallSuccess;
+                return analyzer.Build(buildEnvironment: Environments.GetEnvironment(analyzer: analyzer, targetFramework: null, options: environmentOptions)).OverallSuccess;
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -743,17 +962,20 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
 
     private sealed class LoadState
     {
-        public LoadState(string projectPath, bool restore, BuildEnvironmentCache environments)
+        public LoadState(string projectPath, bool restore, LoadSession? session)
         {
             ProjectPath = projectPath;
-            Environments = environments;
             ProjectDirectory = Path.GetDirectoryName(path: projectPath) ?? Environment.CurrentDirectory;
             Restore = restore;
+            Session = session;
+            Environments = session?.Environments ?? new BuildEnvironmentCache();
         }
 
         public string ProjectPath { get; }
 
         public bool Restore { get; }
+
+        public LoadSession? Session { get; }
 
         public BuildEnvironmentCache Environments { get; }
 
