@@ -80,7 +80,7 @@ jobs:
           }
 
       - name: Pack CLI tool
-        run: dotnet pack src/Typewriter.Cli/Typewriter.Cli.csproj --configuration Release --no-build --output artifacts/packages -p:Version=${{ steps.version.outputs.version }}
+        run: dotnet pack src/Typewriter.Cli/Typewriter.Cli.csproj --configuration Release --output artifacts/packages -p:Version=${{ steps.version.outputs.version }} -p:PackPrecompiled=true
 
       - name: Upload package
         uses: actions/upload-artifact@v4
@@ -101,7 +101,8 @@ jobs:
         env:
           NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
         run: |
-          foreach ($package in Get-ChildItem artifacts/packages/*.nupkg) {
+          # The package without a platform refers to the others, so it goes last.
+          foreach ($package in Get-ChildItem artifacts/packages/*.nupkg | Sort-Object { $_.Name.Length } -Descending) {
             dotnet nuget push $package.FullName --api-key $env:NUGET_API_KEY --source https://api.nuget.org/v3/index.json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

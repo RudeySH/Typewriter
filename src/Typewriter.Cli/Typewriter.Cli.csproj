@@ -18,6 +18,12 @@
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <PackageIcon>icon.png</PackageIcon>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(PackPrecompiled)' == 'true'">
+    <RuntimeIdentifiers>win-x64;any</RuntimeIdentifiers>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <SelfContained>false</SelfContained>
+    <UseAppHost>false</UseAppHost>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Remove="Microsoft.CodeAnalysis.Common" />
     <PackageReference Remove="Microsoft.CodeAnalysis.CSharp" />
