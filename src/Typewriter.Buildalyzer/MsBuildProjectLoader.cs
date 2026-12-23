@@ -933,7 +933,12 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
             try
             {
                 var workspacePath = Path.GetFullPath(path: project.WorkspacePath);
-                var analyzer = GetManager(workspacePath: workspacePath).GetProject(projectFilePath: Path.GetFullPath(path: project.ProjectPath));
+                var manager = GetManager(workspacePath: workspacePath);
+
+                // Restoring a .NET Framework project with the MSBuild of the .NET SDK loses its default runtime identifiers.
+                var analyzer = projectPaths
+                    .Select(selector: path => manager.GetProject(projectFilePath: path))
+                    .MaxBy(keySelector: candidate => candidate is not null && BuildEnvironmentCache.RequiresFrameworkMsBuild(projectFile: candidate.ProjectFile, targetFramework: null));
                 if (analyzer is null)
                 {
                     return false;

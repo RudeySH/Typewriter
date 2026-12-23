@@ -39,6 +39,13 @@ internal sealed class BuildEnvironmentCache
             workingDirectory: options.WorkingDirectory);
     }
 
+    internal static bool RequiresFrameworkMsBuild(
+        IProjectFile projectFile,
+        string? targetFramework) =>
+        projectFile.RequiresNetFramework
+        || (projectFile.UsesSdk
+            && (targetFramework is null ? projectFile.TargetFrameworks : [targetFramework]).All(predicate: IsNetFramework));
+
     private static BuildEnvironment CreateEnvironment(
         IProjectAnalyzer analyzer,
         string? targetFramework)
@@ -52,13 +59,6 @@ internal sealed class BuildEnvironmentCache
 
         return analyzer.EnvironmentFactory.GetBuildEnvironment(targetFramework: targetFramework, options: options)!;
     }
-
-    private static bool RequiresFrameworkMsBuild(
-        IProjectFile projectFile,
-        string? targetFramework) =>
-        projectFile.RequiresNetFramework
-        || (projectFile.UsesSdk
-            && (targetFramework is null ? projectFile.TargetFrameworks : [targetFramework]).All(predicate: IsNetFramework));
 
     private static bool IsNetFramework(string targetFramework) =>
         targetFramework.StartsWith(value: "net", comparisonType: StringComparison.OrdinalIgnoreCase)
