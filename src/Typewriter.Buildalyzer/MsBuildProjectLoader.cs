@@ -60,7 +60,7 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
                 message: $"Project file does not exist: {projectPath}.");
         }
 
-        var state = new LoadState(projectPath: projectPath, restore: restore);
+        var state = new LoadState(projectPath: projectPath, restore: restore, environments: session?.Environments ?? new BuildEnvironmentCache());
         try
         {
             var workspacePath = Path.GetFullPath(path: project.WorkspacePath);
@@ -146,12 +146,12 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
         ApplyGlobalProperties(analyzer: analyzer, properties: solutionProperties);
 
         var isInnerBuild = !string.IsNullOrWhiteSpace(value: requestedTargetFramework) || !analyzer.ProjectFile.IsMultiTargeted;
-        var results = BuildProject(analyzer: analyzer, requestedTargetFramework: requestedTargetFramework, restore: state.Restore, isInnerBuild: isInnerBuild);
+        var results = BuildProject(state: state, analyzer: analyzer, requestedTargetFramework: requestedTargetFramework, isInnerBuild: isInnerBuild);
 
         // ProjectFile does not read TargetFrameworks set in an import, so only MSBuild can tell the project is multi-targeted.
         if (isInnerBuild && analyzer.ProjectFile.TargetFrameworks.Length == 0 && IsMissingCompileTarget(results: results))
         {
-            results = BuildProject(analyzer: analyzer, requestedTargetFramework: requestedTargetFramework, restore: state.Restore, isInnerBuild: false);
+            results = BuildProject(state: state, analyzer: analyzer, requestedTargetFramework: requestedTargetFramework, isInnerBuild: false);
         }
 
         var result = SelectResult(results: results, requestedTargetFramework: requestedTargetFramework);
@@ -268,15 +268,14 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
     }
 
     private static global::Buildalyzer.IAnalyzerResults BuildProject(
+        LoadState state,
         global::Buildalyzer.IProjectAnalyzer analyzer,
         string? requestedTargetFramework,
-        bool restore,
         bool isInnerBuild)
     {
-        var environmentOptions = CreateEnvironmentOptions(restore: restore, isInnerBuild: isInnerBuild);
-        return string.IsNullOrWhiteSpace(value: requestedTargetFramework)
-            ? analyzer.Build(environmentOptions: environmentOptions)
-            : analyzer.Build(targetFramework: requestedTargetFramework, environmentOptions: environmentOptions);
+        var targetFramework = string.IsNullOrWhiteSpace(value: requestedTargetFramework) ? null : requestedTargetFramework;
+        var environment = state.Environments.GetEnvironment(analyzer: analyzer, targetFramework: targetFramework, options: CreateEnvironmentOptions(restore: state.Restore, isInnerBuild: isInnerBuild));
+        return analyzer.Build(targetFramework: targetFramework!, buildEnvironment: environment);
     }
 
     private static bool IsMissingCompileTarget(global::Buildalyzer.IAnalyzerResults results) =>
@@ -593,6 +592,8 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
         private string? _workspacePath;
         private global::Buildalyzer.AnalyzerManager? _manager;
 
+        public BuildEnvironmentCache Environments { get; } = new();
+
         public async Task<ProjectLoadResult> LoadAsync(ProjectContext project, CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(argument: project);
@@ -742,9 +743,10 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
 
     private sealed class LoadState
     {
-        public LoadState(string projectPath, bool restore)
+        public LoadState(string projectPath, bool restore, BuildEnvironmentCache environments)
         {
             ProjectPath = projectPath;
+            Environments = environments;
             ProjectDirectory = Path.GetDirectoryName(path: projectPath) ?? Environment.CurrentDirectory;
             Restore = restore;
         }
@@ -752,6 +754,8 @@ public sealed class MsBuildProjectLoader : IProjectWorkspaceLoader
         public string ProjectPath { get; }
 
         public bool Restore { get; }
+
+        public BuildEnvironmentCache Environments { get; }
 
         public string ProjectDirectory { get; set; }
 
