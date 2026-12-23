@@ -28,6 +28,35 @@ public sealed class ParallelProjectLoadTests
         workspace.LoadCounts.Should().HaveCount(expected: 4);
     }
 
+    [Fact]
+    public async Task ProjectsContinueWhenTheirReferencesAreCompiled()
+    {
+        using var workspace = new DiamondWorkspace();
+        await workspace.CreateAsync();
+        using var appCompiled = new ManualResetEventSlim();
+        var sharedWaited = false;
+        var context = workspace.Context with
+        {
+            PerformanceSink = timing =>
+            {
+                var name = Path.GetFileNameWithoutExtension(path: timing.ProjectPath);
+                if (string.Equals(a: name, b: App, comparisonType: StringComparison.Ordinal) && string.Equals(a: timing.Stage, b: "Source generators", comparisonType: StringComparison.Ordinal))
+                {
+                    appCompiled.Set();
+                }
+                else if (string.Equals(a: name, b: Shared, comparisonType: StringComparison.Ordinal) && string.Equals(a: timing.Stage, b: "Diagnostics", comparisonType: StringComparison.Ordinal))
+                {
+                    sharedWaited = appCompiled.Wait(timeout: TimeSpan.FromSeconds(value: 10));
+                }
+            },
+        };
+
+        var metadata = await workspace.Provider.GetMetadataAsync(project: context, cancellationToken: CancellationToken.None);
+
+        sharedWaited.Should().BeTrue();
+        metadata.Types.Select(selector: type => type.Name).Should().BeEquivalentTo(App, Left, Right, Shared);
+    }
+
     private sealed class DiamondWorkspace : IProjectWorkspaceLoader, IDisposable
     {
         private readonly string _directory = Path.Combine(path1: Path.GetTempPath(), path2: "Typewriter.Parallel-" + Guid.NewGuid().ToString(format: "N"));
